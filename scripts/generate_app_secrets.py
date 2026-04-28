@@ -1,12 +1,13 @@
 from pathlib import Path
-import os
+import argparse
+import re
 import secrets
 import string
-import wifi_qrcode_generator.generator
-import qrcode
-import re
 
-Import("env")
+try:
+    Import("env")
+except NameError:
+    env = None
 
 fn_app_secrets_ini = Path("./app_secrets.ini")
 fn_wifi_qr_code_png = Path("./data/wifi_qr_code.png")
@@ -19,25 +20,76 @@ def build_flags_as_dict(env):
         parsed = env.ParseFlags(env["BUILD_FLAGS"])
         cpp_defines = parsed.get("CPPDEFINES")
         build_flags = dict(cpp_defines)
-    except:
+    except Exception:
         pass
     return build_flags
 
 
-def clean_app_secrets(target, source, env):
+def clean_app_secrets(target=None, source=None, env=None):
     fn_app_secrets_ini.unlink(missing_ok=True)
 
 
-def generate_qr_codes(target, source, env):
-    if not fn_app_secrets_ini.exists():
+def generate_app_secrets(target=None, source=None, env=None, ap_pwd_length=None):
+    if fn_app_secrets_ini.exists():
         print(
-            f"ERROR: '{fn_app_secrets_ini}' has not been generated yet. "
-            "Run 'Generate Secrets' first (pio run -t app_secrets_generate)"
+            f"ERROR: File '{fn_app_secrets_ini}' exists already, will not overwrite it. "
+            "Run 'Delete Secrets' first (pio run -t app_secrets_clean)"
         )
         return 1  # Fail
 
-    build_flags = build_flags_as_dict(env)
-    ssid = build_flags["ACCESS_POINT_ESSID"].replace('"', "")
+    alphabet = string.ascii_letters + string.digits
+    if ap_pwd_length is None and env is not None:
+        ap_pwd_length = int(env.GetProjectOption("custom_ap_pwd_length"))
+    if ap_pwd_length is None:
+        ap_pwd_length = 20
+
+    random_password = "".join(secrets.choice(alphabet) for _ in range(ap_pwd_length))
+    fn_app_secrets_ini.write_text(
+        f"""
+[app_secrets]
+build_flags=
+    -D ACCESS_POINT_PSK='\"{random_password}\"'
+"""
+    )
+
+
+def _read_access_point_psk_from_app_secrets():
+    if not fn_app_secrets_ini.exists():
+        raise FileNotFoundError(
+            f"{fn_app_secrets_ini} does not exist. Run the secrets generator first."
+        )
+
+    contents = fn_app_secrets_ini.read_text()
+    match = re.search(r'-D\s+ACCESS_POINT_PSK=\'"([^"]+)"\'', contents)
+    if not match:
+        raise RuntimeError(f"Could not find ACCESS_POINT_PSK in {fn_app_secrets_ini}")
+    return match.group(1)
+
+
+def generate_qr_codes(
+    target=None,
+    source=None,
+    env=None,
+    ssid=None,
+    password=None,
+    access_point_ip=None,
+):
+    import qrcode
+    import wifi_qrcode_generator.generator
+
+    if env is not None:
+        build_flags = build_flags_as_dict(env)
+        ssid = build_flags.get("ACCESS_POINT_ESSID", '"RopeSnap"').replace('"', "")
+        password = build_flags.get("ACCESS_POINT_PSK", '""').replace('"', "")
+        access_point_ip = re.sub(
+            r"[^0-9.]", "", build_flags.get("ACCESS_POINT_IP", "IPAddress(192, 168, 4, 1)").replace(
+                ",", "."
+            )
+        )
+    else:
+        ssid = ssid or "RopeSnap"
+        password = password or _read_access_point_psk_from_app_secrets()
+        access_point_ip = access_point_ip or "192.168.4.1"
 
     print("Instructions:")
     print()
@@ -46,13 +98,12 @@ def generate_qr_codes(target, source, env):
         ssid=ssid,
         hidden=False,
         authentication_type="WPA",
-        password=build_flags["ACCESS_POINT_PSK"].replace('"', ""),
+        password=password,
     )
     qr_code.print_ascii()
     qr_code.make_image().save(fn_wifi_qr_code_png)
 
-    ap_ip = re.sub(r"[^0-9.]", "", build_flags["ACCESS_POINT_IP"].replace(",", "."))
-    app_url = f"http://{ap_ip}/"
+    app_url = f"http://{access_point_ip}/"
     print()
     print(f"2) Scan QR-code to open the web application ({app_url})")
     qr_code = qrcode.QRCode()
@@ -61,49 +112,61 @@ def generate_qr_codes(target, source, env):
     qr_code.make_image().save(fn_app_url_qr_png)
 
 
-def generate_app_secrets(target, source, env):
-    if fn_app_secrets_ini.exists():
-        print(
-            f"ERROR: File '{fn_app_secrets_ini}' exists already, will not overwrite it. "
-            "Run 'Delete Secrets' first (pio run -t app_secrets_clean)"
+def _run_cli():
+    parser = argparse.ArgumentParser(
+        description="Manage app secrets and QR codes for esp32-load-tester"
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    subparsers.add_parser("generate", help="Generate app_secrets.ini")
+    subparsers.add_parser("clean", help="Delete app_secrets.ini")
+
+    qr_parser = subparsers.add_parser("qr", help="Generate Wi-Fi and app URL QR codes")
+    qr_parser.add_argument("--ssid", default="RopeSnap")
+    qr_parser.add_argument("--password", default=None)
+    qr_parser.add_argument("--ip", default="192.168.4.1")
+
+    args = parser.parse_args()
+
+    if args.command == "generate":
+        return generate_app_secrets(None, None, None)
+    if args.command == "clean":
+        return clean_app_secrets(None, None, None)
+    if args.command == "qr":
+        return generate_qr_codes(
+            None,
+            None,
+            None,
+            ssid=args.ssid,
+            password=args.password,
+            access_point_ip=args.ip,
         )
-        return 1  # Fail
-    else:
-        alphabet = string.ascii_letters + string.digits
-        ap_pwd_length = int(env.GetProjectOption("custom_ap_pwd_length"))
-        random_password = "".join(
-            secrets.choice(alphabet) for i in range(ap_pwd_length)
-        )
-        with open(fn_app_secrets_ini, "w") as fh:
-            fh.write(
-                f"""
-[app_secrets]
-build_flags=
-    -D ACCESS_POINT_PSK='"{random_password}"'
-"""
-            )
 
 
-env.AddCustomTarget(
-    name="app_secrets_generate",
-    dependencies=None,
-    actions=[generate_app_secrets],
-    title="Generate Secrets",
-    description="Generate app_secrets.ini (access-point password, ...)",
-)
+if env is not None:
+    env.AddCustomTarget(
+        name="app_secrets_generate",
+        dependencies=None,
+        actions=[generate_app_secrets],
+        title="Generate Secrets",
+        description="Generate app_secrets.ini (access-point password, ...)",
+    )
 
-env.AddCustomTarget(
-    name="wifi_qr_code_generate",
-    dependencies=None,
-    actions=[generate_qr_codes],
-    title="Generate Wifi QR",
-    description=f"Generate two QR codes: Wifi credentials '{fn_wifi_qr_code_png}' and application URL '{fn_app_url_qr_png}'",
-)
+    env.AddCustomTarget(
+        name="wifi_qr_code_generate",
+        dependencies=None,
+        actions=[generate_qr_codes],
+        title="Generate Wifi QR",
+        description=f"Generate two QR codes: Wifi credentials '{fn_wifi_qr_code_png}' and application URL '{fn_app_url_qr_png}'",
+    )
 
-env.AddCustomTarget(
-    name="app_secrets_clean",
-    dependencies=None,
-    actions=[clean_app_secrets],
-    title="Delete Secrets",
-    description="Delete app_secrets.ini",
-)
+    env.AddCustomTarget(
+        name="app_secrets_clean",
+        dependencies=None,
+        actions=[clean_app_secrets],
+        title="Delete Secrets",
+        description="Delete app_secrets.ini",
+    )
+else:
+    if __name__ == "__main__":
+        _run_cli()
